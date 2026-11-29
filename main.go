@@ -64,7 +64,7 @@ import (
 
 // Version is set via -ldflags "-X main.Version=v0.2.0" at build time;
 // the const fallback keeps `beamdrop --version` honest when run from `go run`.
-var Version = "v0.9.2"
+var Version = "v0.9.3"
 
 const (
 	chunkSize              = 16 * 1024
@@ -94,8 +94,9 @@ const (
 	probeResultWait  = 10 * time.Second // CPU-bound receivers answer late (event-queue backlog)
 	probeRateFactor  = 0.8
 	ccTickInterval   = 500 * time.Millisecond
-	ccLossWindowNear = 1000 // ms — ignore chunks sent more recently (acks in flight)
-	ccLossWindowFar  = 3000 // ms — ...and older than this (already judged)
+	ccLossWindowNear = 1000 // ms — a chunk is judged delivered-or-lost this long after its send
+	quietTicksReset  = 12   // bitmap silent this many ticks (6 s): re-measure the path afterwards
+	ccSettleMS       = 300  // ms — sends this soon after a rate change still reflect the old rate
 	ccMinSample      = 20
 	ccMinRate        = 256 * 1024.0
 	ccMaxRate        = 500 * 1024 * 1024.0
@@ -112,6 +113,8 @@ const (
 	stallTimeout      = 30 * time.Second // stalled this long → try ICE restart (VPN/network change)
 	stallHardTimeout  = 3 * time.Minute  // stalled this long → give up for real
 	stallRejoinAfter  = 20 * time.Second // after stallTimeout: ICE restarts failed → rejoin as a new sender
+	sctpMinCwnd       = 16 * 1024
+	connectRetryAfter = 15 * time.Second // receiver present but not connected this long → start over
 	statsInterval     = 2 * time.Second  // sender->server stats cadence
 )
 
@@ -590,10 +593,16 @@ func newDirectAPI() *webrtc.API {
 			}
 		}
 	}
-	if len(skip) == 0 {
-		return webrtc.NewAPI()
-	}
 	se := webrtc.SettingEngine{}
+	// SCTP has a loss-based congestion control of its own underneath ours.
+	// On a lossy path it shrinks a connection's window to one packet and
+	// backs its retransmit timer off to a minute, and megabytes sit queued
+	// in that connection while the others run (measured at 15% loss: 4 MB
+	// stuck, and the bitmap reports on the control channel arriving seconds
+	// late). Keep it from going below TCP's initial window (10 packets) and
+	// cap the timer; the pacing above stays the real limit.
+	se.SetSCTPMinCwnd(sctpMinCwnd)
+	se.SetSCTPRTOMax(2 * time.Second)
 	se.SetInterfaceFilter(func(name string) bool { return !skip[name] })
 	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
 }
@@ -651,7 +660,7 @@ func ptr[T any](v T) *T { return &v }
 // receiver slower than the path (phones) loses most of Phase 1 outright and
 // then crawls through a huge reliable-DC retransmit tail - the observed
 // "starts at 26MB/s, finishes at 4MB/s" pattern. The probe seeds the rate;
-// the AIMD loop tracks the receiver's bitmap from there.
+// the Phase F loop steers it by what the receiver's bitmap shows arriving.
 type ccState struct {
 	mu      sync.Mutex
 	enabled bool
@@ -821,6 +830,12 @@ func runSend(args []string) {
 		peerToken = ho.token // same peerId server-side: the new receiver sees no churn
 	}
 	ws, err := dialSignaling(server, room, peerToken)
+	// Rejoining after an outage: the line may well still be down. Keep
+	// trying for as long as the stall watchdog would have waited.
+	for t0 := time.Now(); err != nil && ho != nil && ho.rejoin && time.Since(t0) < stallHardTimeout; {
+		time.Sleep(3 * time.Second)
+		ws, err = dialSignaling(server, room, peerToken)
+	}
 	if err != nil {
 		die(fmt.Errorf("dial signaling: %w", err))
 	}
@@ -1120,12 +1135,25 @@ func runSend(args []string) {
 	// receiverGone: the receiver left mid-transfer. A new one restarts us via
 	// handoff; until then there is nobody to send to.
 	var receiverGone atomic.Bool
+	var offeredAt atomic.Int64 // unix ms of the last offer round (0 = no receiver yet)
 	sendOffers := func(peerID string) {
 		remotePeerID.Store(peerID)
+		offeredAt.Store(time.Now().UnixMilli())
 		for i, pc := range pcs {
 			pcIdx := i
 			p := pc
 			go func() {
+				// Already offered (to a receiver that then lost its signaling
+				// identity during an outage and came back as a new peer): a
+				// second CreateOffer is refused in have-local-offer, and the
+				// newcomer would wait forever. Send it the pending offer.
+				if p.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
+					if ld := p.LocalDescription(); ld != nil {
+						dbgf("[pc%d] re-sending pending offer to %s\n", pcIdx, peerID)
+						_ = ws.write(sigMsg{Type: "offer", To: peerID, SDP: ld, PcIdx: ptr(pcIdx)})
+						return
+					}
+				}
 				offer, err := p.CreateOffer(nil)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "[pc%d] CreateOffer error: %v\n", pcIdx, err)
@@ -1149,6 +1177,7 @@ func runSend(args []string) {
 	takeoverOffered := false
 
 	wsErr := make(chan error, 1)
+	rejoinFullTries := 0
 	go func() {
 		for {
 			var msg sigMsg
@@ -1181,13 +1210,16 @@ func runSend(args []string) {
 			dbgf("[ws] recv type=%s peer=%s pcIdx=%d\n", msg.Type, msg.PeerID, idx)
 			switch msg.Type {
 			case "joined":
-				// Takeover: role "guest" means the receiver is already in
-				// the room (no peer-joined will come for it) - offer now.
+				// Role "guest" means the receiver is already in the room
+				// (no peer-joined will come for it) - offer now. That is
+				// the normal case for a takeover, and it also happens when
+				// a scripted receiver opens the link before our own
+				// signaling connection is up (seen on a lossy line).
 				// Role "host" = empty room: wait for peer-joined as usual.
-				if takeover && msg.Role == "guest" && !takeoverOffered {
+				if msg.Role == "guest" && !takeoverOffered {
 					takeoverOffered = true
 					if prev, _ := remotePeerID.Load().(string); prev == "" {
-						dbgf("[ws] takeover: receiver already in the room -> broadcasting offers\n")
+						dbgf("[ws] receiver already in the room -> broadcasting offers\n")
 						offerBroadcast.Store(true)
 						sendOffers("")
 					}
@@ -1235,6 +1267,15 @@ func runSend(args []string) {
 					fmt.Fprintf(os.Stderr, "\nReceiver left - waiting for it (or a new receiver) to join...\n")
 				}
 			case "error":
+				// Rejoining after an outage: our "leave" may never have reached
+				// the server, which then holds the old slot until it notices
+				// the dead socket and its reconnect grace runs out. Keep
+				// knocking - the socket was closed on us, so the next read
+				// fails and re-dials.
+				if msg.Reason == "room_full" && ho != nil && ho.rejoin && rejoinFullTries < 90 {
+					rejoinFullTries++
+					continue
+				}
 				select {
 				case wsErr <- fmt.Errorf("signaling error: %s", msg.Reason):
 				default:
@@ -1248,10 +1289,27 @@ func runSend(args []string) {
 	opened := 0
 	openTimeout := time.NewTimer(10 * time.Minute)
 	defer openTimeout.Stop()
+	openTick := time.NewTicker(time.Second)
+	// Each retry waits longer (15 s, 30 s, ...) so a path that is merely
+	// slow to connect is not restarted forever.
+	connectTries, _ := strconv.Atoi(os.Getenv("BEAMDROP_CONNECT_TRIES"))
+	connectWait := connectRetryAfter.Milliseconds() * int64(connectTries+1)
+	defer openTick.Stop()
 	for opened < totalDCs {
 		select {
 		case <-openCh:
 			opened++
+		case <-openTick.C:
+			// The receiver is here but a connection did not come up. On a
+			// lossy path a handshake now and then never completes (seen at
+			// 15% loss: three of four connections up in seconds, the fourth
+			// still not after ten minutes). Nothing has been sent yet, so
+			// start over with fresh connections.
+			if at := offeredAt.Load(); at > 0 && time.Now().UnixMilli()-at > connectWait &&
+				!receiverGone.Load() && os.Getenv("BEAMDROP_NO_REJOIN") != "1" {
+				os.Setenv("BEAMDROP_CONNECT_TRIES", strconv.Itoa(connectTries+1))
+				rejoinAsNewSender(room, keyBytes, sendChunkSize, ws, pcs, "a connection to the receiver did not come up - trying again with fresh connections")
+			}
 		case err := <-wsErr:
 			die(err)
 		case <-openTimeout.C:
@@ -1606,7 +1664,7 @@ func runSend(args []string) {
 						all = append(all, pc)
 					}
 					extraMu.Unlock()
-					rejoinAsNewSender(room, keyBytes, sendChunkSize, ws, all)
+					rejoinAsNewSender(room, keyBytes, sendChunkSize, ws, all, "")
 					return
 				}
 				if d >= stallHardTimeout {
@@ -1667,22 +1725,62 @@ func runSend(args []string) {
 		}
 	}()
 
-	// ===== Phase F: AIMD on loss measured from the receiver's bitmap =====
-	// A chunk sent 1–3s ago that still isn't in the bitmap is presumed lost.
-	// <1% loss -> rate ×1.1; >5% -> ×0.8, with the non-congestive-loss guard:
-	// 3 straight cuts that don't improve loss mean the loss is ambient
-	// (radio / random), so hold instead of death-spiraling to the floor.
+	// ===== Phase F: rate control on what actually arrives =====
+	// Loss alone says nothing about congestion: a radio or VPN path drops a
+	// steady few percent at any rate, and a loss-driven controller pins itself
+	// to the floor there. What tells the two apart is whether the share of
+	// chunks that arrive depends on the rate. So: raise the rate, and keep the
+	// raise only if the delivered share held up (the extra bytes arrived);
+	// when the share drops, lower the rate and keep that only if the share
+	// recovers. Loss that does not move with the rate is left alone.
+	//
+	// Every chunk is judged once, 1 s after it was sent (ccLossWindowNear),
+	// against the receiver's bitmap; a period is ~2.5 s at one rate.
 	ccDebug := os.Getenv("BEAMDROP_DEBUG") == "1"
-	var ccLastLossPct atomic.Int64 // last measured loss ×10 (‰/10), for the progress line
+	ccFixed, _ := strconv.ParseFloat(os.Getenv("BEAMDROP_TEST_CC_MBPS"), 64) // test hook: pin the rate (MB/s)
+	var ccLastLossPct atomic.Int64                                           // ambient packet loss x10 (permille), for the progress line
+	type ccSent struct {
+		seq uint32
+		ms  int64
+	}
+	var (
+		ccLogMu sync.Mutex
+		ccLog   []ccSent // datagram sends not yet judged, oldest first
+	)
 	if cc.enabled {
+		if ccFixed > 0 {
+			cc.setRate(ccFixed * 1048576)
+		}
 		go func() {
 			ticker := time.NewTicker(ccTickInterval)
 			defer ticker.Stop()
-			decreaseStreak, holdTicks := 0, 0
-			streakStartLoss := 0.0
-			var lastVer int64 = -1
-			stallTicks := 0
-			slowStart := true
+			const (
+				stMeasure = iota // no baseline yet: measure the delivered share at this rate
+				stDown           // lowered the rate: did the share recover?
+				stUp             // raised the rate: did the share hold?
+				stHold           // at a rate that works; re-try upward when holdLeft runs out
+			)
+			stName := [...]string{"measure", "down", "up", "hold"}
+			state := stMeasure
+			var (
+				baseRate, baseEff float64 // last rate whose sends arrived in proportion, and its share
+				prevRate, prevEff float64 // stDown: the point we stepped down from
+				goodEff           float64 // stDown: a share this good ends the descent at once
+				step              = ccSlowStartGrowth
+				holdLeft, fails   int
+				winStart          int64 // ms; sends before this belong to the previous rate
+				n, ok             int
+				lastVer           int64 = -1
+				stallTicks        int
+			)
+			newPeriod := func() {
+				winStart = time.Now().UnixMilli() + ccSettleMS
+				n, ok = 0, 0
+			}
+			setRate := func(r float64) {
+				cc.setRate(r)
+				newPeriod()
+			}
 			for {
 				select {
 				case <-abortSig:
@@ -1700,24 +1798,30 @@ func runSend(args []string) {
 				if rb == nil {
 					continue
 				}
-				// Frozen bitmap = the receiver's event loop is clogged and
-				// can't even report. Judging loss against it would read 100%
-				// and death-spiral; blasting on unchanged would drown the
-				// receiver further. Do what TCP does on a zero window: back
-				// off boundedly until it shows signs of life.
+				// Frozen bitmap = the receiver cannot even report (event loop
+				// clogged, or the path is down). Judging against it would
+				// read as total loss. Do what TCP does on a zero window: drop
+				// once to just under its observed absorption so a backlog
+				// shrinks, and only decay further if the silence drags on.
 				if ver == lastVer {
 					stallTicks++
-					// The receiver stopped reporting - it is busy draining a
-					// backlog, not gone. Drop ONCE to just under its observed
-					// absorption so the backlog shrinks, and only decay
-					// further if the silence drags on (5s+).
-					if stallTicks == 2 || (stallTicks > 10 && stallTicks%4 == 0) {
+					// On a lossy path the bitmap itself arrives late now and then
+					// (it rides a reliable channel that has to retransmit), so
+					// a second of silence means nothing there; wait for three.
+					quietAt := 2
+					if baseEff < 0.9 {
+						quietAt = 6
+					}
+					if baseEff < 0.3 {
+						quietAt = 10
+					}
+					if ccFixed == 0 && (stallTicks == quietAt || (stallTicks > 10 && stallTicks%4 == 0)) {
 						before := cc.getRate()
 						target := before * 0.5
 						if drain > 0 {
-							// Just under capacity is enough to shrink the
-							// backlog; ×0.6 dug a needless trough.
-							target = math.Max(drain*0.85, ccMinRate)
+							// drain is what arrived; on a lossy path the send
+							// rate that feeds it is higher by the lost share.
+							target = math.Max(drain*0.85/math.Max(baseEff, 0.1), ccMinRate)
 						}
 						if target < before {
 							cc.setRate(target)
@@ -1730,88 +1834,164 @@ func runSend(args []string) {
 					continue
 				}
 				lastVer = ver
+				if stallTicks >= quietTicksReset {
+					// Back from silence: what we knew about the path is stale.
+					state, step, fails = stMeasure, ccSlowStartGrowth, 0
+					newPeriod()
+				}
 				stallTicks = 0
+
 				nowMS := time.Now().UnixMilli()
-				sampled, lost := 0, 0
-				for s := 0; s < expectedChunks; s++ {
-					ts := atomic.LoadInt64(&sendTimes[s])
-					if ts == 0 || ts > nowMS-ccLossWindowNear || ts < nowMS-ccLossWindowFar {
+				ccLogMu.Lock()
+				cut := 0
+				for cut < len(ccLog) && ccLog[cut].ms <= nowMS-ccLossWindowNear {
+					cut++
+				}
+				due := ccLog[:cut:cut]
+				ccLog = ccLog[cut:]
+				ccLogMu.Unlock()
+				for _, s := range due {
+					if s.ms < winStart {
 						continue
 					}
-					sampled++
-					if !getBit(rb, s) {
-						lost++
+					n++
+					if getBit(rb, int(s.seq)) {
+						ok++
 					}
 				}
-				if sampled < ccMinSample {
-					continue
+				winSec := float64(nowMS-ccLossWindowNear-winStart) / 1000
+				eff := 0.0
+				if n > 0 {
+					eff = float64(ok) / float64(n)
 				}
-				chunkLoss := float64(lost) / float64(sampled)
-				// Judge loss at the PACKET level, not the chunk level. One
-				// lost UDP packet kills the whole chunk, so at 48KB (~41
-				// packets) a mere 2% radio packet loss reads as >50% chunk
-				// loss - which used to trip the hard-cut every tick and
-				// death-spiral the rate to the floor (observed on Pixel).
+				// A raise that plainly went over the top is undone without
+				// waiting out the period (over capacity, nearly every chunk
+				// loses a packet, so the share collapses rather than dips).
+				// "Plainly": at least 20 arrivals were due and under half came.
+				early := state == stUp && ccFixed == 0 && float64(n)*baseEff >= 20 && eff < 0.5*baseEff
+				if !early {
+					if winSec < 1.0 {
+						continue
+					}
+					if n < ccMinSample || (ok < 30 && winSec < 3.0) {
+						if winSec >= 5.0 {
+							newPeriod() // sender idle: nothing to judge
+						}
+						continue
+					}
+				}
+				rate := cc.getRate()
+				sent := float64(n) * float64(sendChunkSize) / math.Max(winSec, 0.5)
+				limited := sent < 0.7*rate // pacing is not what limits the sender right now
 				pktPerChunk := math.Max(1, float64(sendChunkSize+20)/1200)
-				loss := 1 - math.Pow(1-chunkLoss, 1/pktPerChunk)
-				before := cc.getRate()
+				ccLastLossPct.Store(int64((1 - math.Pow(math.Max(eff, 1e-6), 1/pktPerChunk)) * 1000))
+				wasState, pn, pok := state, n, ok
+				// Sampling noise of the share (relative, 2 sigma, for a
+				// comparison of two periods): few chunks on a lossy path
+				// cannot resolve a 5% difference, many on a clean one can.
+				noise := 1.0
+				if ok > 0 {
+					noise = 2 * math.Sqrt(2*(1-eff)/float64(ok))
+				}
 				switch {
-				case loss < 0.01:
-					if slowStart {
-						cc.setRate(before * ccSlowStartGrowth)
+				case ccFixed > 0:
+					newPeriod()
+				case state == stMeasure:
+					if limited {
+						rate = math.Max(sent, ccMinRate)
+					}
+					if baseEff > 0 && eff >= 0.7*baseEff {
+						// Back from a silence and the path delivers the share
+						// it did before: carry on from here.
+						baseRate, baseEff = rate, (baseEff+eff)/2
+						state, holdLeft, step = stHold, 1, 1.25
+						newPeriod()
+					} else if eff < 0.5 {
+						// Half or more of the chunks are not arriving. Either
+						// we are over capacity or the path is just that lossy;
+						// one step down tells which.
+						prevRate, prevEff, goodEff = rate, eff, 0.9
+						state = stDown
+						setRate(rate * 0.5)
 					} else {
-						// Explore above the receiver's observed absorption,
-						// but not past ×1.35 of it - unbounded growth is what
-						// caused the 5->24MB/s sawtooth on CPU-bound
-						// receivers (climb, backlog, quiet-freeze, deep cut).
-						next := before * 1.1
-						if drain > 0 && next > drain*1.35 {
-							next = math.Max(before, drain*1.35)
-						}
-						cc.setRate(next)
+						baseRate, baseEff = rate, eff
+						state = stUp
+						setRate(rate * step)
 					}
-					decreaseStreak = 0
-				case loss > 0.5:
-					slowStart = false
-					// Majority loss is never ambient radio noise - we are far
-					// above capacity (e.g. probe failed and we started
-					// uncapped). Halve without engaging the ambient-loss
-					// guard so we reach a sane rate in a few ticks.
-					cc.setRate(before * 0.5)
-					decreaseStreak = 0
-					holdTicks = 0
-				case loss > 0.05:
-					slowStart = false
-					improving := decreaseStreak == 0 || loss < streakStartLoss*0.85
-					if improving || decreaseStreak < 3 {
-						if decreaseStreak == 0 || improving {
-							streakStartLoss = loss
+				case state == stUp:
+					// Kept if at least half of the extra bytes arrived.
+					// On a clean, well-sampled path, ask for nearly all of them.
+					need := math.Max((1+0.5*(step-1))/step, math.Min(0.95, 1-noise))
+					good := !early && eff >= baseEff*need
+					if !limited && good {
+						// Same share at both rates: two samples of one number.
+						baseRate, baseEff, fails = rate, (baseEff+eff)/2, 0
+						setRate(rate * step)
+						break
+					}
+					if !limited && !early && winSec < 6 && eff >= baseEff*need*(1-noise) {
+						continue // too close to call on this few chunks: keep counting
+					}
+					if !good {
+						fails++
+						if step > 1.25 {
+							step = 1.25
+						} else if n >= 400 {
+							step = 1.1
 						}
-						cc.setRate(before * 0.8)
-						decreaseStreak++
-						holdTicks = 0
+					}
+					state = stHold
+					holdLeft = 2
+					if fails > 1 {
+						holdLeft = min(2<<(fails-1), 16)
+					}
+					setRate(baseRate)
+				case state == stHold:
+					if !limited && eff < baseEff*(1-math.Max(0.12, 1.5*noise)) {
+						prevRate, prevEff, goodEff = rate, eff, 0.9*baseEff
+						state, fails = stDown, 0
+						setRate(rate * 0.75)
+						break
+					}
+					if !limited {
+						baseEff = 0.85*baseEff + 0.15*eff
+					}
+					holdLeft--
+					if holdLeft <= 0 && !limited {
+						state = stUp
+						setRate(rate * step)
 					} else {
-						holdTicks++
-						if holdTicks%4 == 0 {
-							cc.setRate(before * 1.05)
-						}
+						newPeriod()
 					}
-				default:
-					decreaseStreak = 0
-				}
-				// While we are losing chunks, never run faster than what the
-				// receiver demonstrably absorbs (×1.2 headroom). This snaps
-				// the rate to the true capacity in one tick instead of
-				// stepping down through many multiplicative cuts.
-				if loss > 0.05 && drain > 0 {
-					if limit := drain * 1.2; cc.getRate() > limit {
-						cc.setRate(limit)
+				case state == stDown:
+					switch {
+					case ok == 0 && rate > ccMinRate*1.01:
+						prevRate, prevEff = rate, 0
+						setRate(rate * 0.5)
+					case eff >= prevEff*1.25 && eff >= goodEff, rate <= ccMinRate*1.01:
+						baseRate, baseEff = rate, eff
+						state, holdLeft, step = stHold, 1, 1.25
+						newPeriod()
+					case eff >= prevEff*1.25:
+						// Sending less delivered a larger share: we were over
+						// capacity. Keep going down until it stops helping.
+						prevRate, prevEff = rate, eff
+						setRate(rate * 0.6)
+					default:
+						// No better at the lower rate: the loss does not
+						// depend on how fast we send. Go back up and stay.
+						baseRate, baseEff = prevRate, (prevEff+eff)/2
+						state, holdLeft, step = stHold, 1, 1.25
+						setRate(baseRate)
 					}
 				}
-				ccLastLossPct.Store(int64(loss * 1000))
-				if after := cc.getRate(); after != before && ccDebug {
-					fmt.Fprintf(os.Stderr, "[cc] pkt-loss %.2f%% (chunk %.1f%%, %d/%d) drain %.1f rate %.1f -> %.1f MB/s\n",
-						loss*100, chunkLoss*100, lost, sampled, drain/1048576, before/1048576, after/1048576)
+				if ccDebug {
+					var queued uint64
+					for _, dc := range dataDCs {
+						queued += dc.BufferedAmount()
+					}
+					fmt.Fprintf(os.Stderr, "[cc] %s: rate %.2f sent %.2f MB/s, arrived %.0f%% (%d/%d, base %.0f%%, queued %dK) -> %s %.2f MB/s\n",
+						stName[wasState], rate/1048576, sent/1048576, eff*100, pok, pn, baseEff*100, queued/1024, stName[state], cc.getRate()/1048576)
 				}
 			}
 		}()
@@ -1848,9 +2028,13 @@ func runSend(args []string) {
 			return err
 		}
 		if int(seq) < len(sendTimes) {
-			// Retransmits refresh the timestamp too, so a chunk re-sent on the
-			// reliable DC isn't blamed as "lost" from its original send time.
-			atomic.StoreInt64(&sendTimes[seq], time.Now().UnixMilli())
+			nowMS := time.Now().UnixMilli()
+			atomic.StoreInt64(&sendTimes[seq], nowMS)
+			if cc.enabled && dc != retransmitDC {
+				ccLogMu.Lock()
+				ccLog = append(ccLog, ccSent{seq, nowMS})
+				ccLogMu.Unlock()
+			}
 		}
 		bytesPushed.Add(int64(len(plaintext)))
 		reportProgress()
@@ -2027,7 +2211,7 @@ func runSend(args []string) {
 	if n, _ := strconv.Atoi(os.Getenv("BEAMDROP_TEST_REJOIN")); n > 0 && (ho == nil || !ho.rejoin) {
 		go func() {
 			time.Sleep(time.Duration(n) * time.Second)
-			rejoinAsNewSender(room, keyBytes, sendChunkSize, ws, pcs)
+			rejoinAsNewSender(room, keyBytes, sendChunkSize, ws, pcs, "")
 		}()
 	}
 	if os.Getenv("BEAMDROP_TEST_ICERESTART") == "1" {
@@ -2154,7 +2338,9 @@ func runSend(args []string) {
 	// total bytes pushed to many multiples of the file size.
 	//
 	// Pass termination rules:
-	//   - We give up after maxRetransmitPasses regardless.
+	//   - We give up after maxRetransmitPasses passes without any gain. (It
+	//     used to be 60 passes in total, which ended a 15%-loss transfer that
+	//     was still gaining ~180 chunks every pass.)
 	//   - We also give up after stagnantPassThreshold consecutive passes
 	//     where the receiver's bitmap shows zero progress (so we don't
 	//     hammer a permanently-broken DC for minutes).
@@ -2173,7 +2359,8 @@ func runSend(args []string) {
 	curInterval := retransmitInterval
 	curBatchLimit := retransmitBatchLimit
 	var goneSince time.Time
-	for pass < maxRetransmitPasses && !transferComplete.Load() {
+	progressPass := 0 // the last pass before which the receiver had gained chunks
+	for pass-progressPass < maxRetransmitPasses && !transferComplete.Load() {
 		select {
 		case err := <-wsErr:
 			die(err)
@@ -2280,6 +2467,7 @@ func runSend(args []string) {
 			}
 		} else {
 			stagnant = 0
+			progressPass = pass
 		}
 		prevReceivedBits = curReceivedBits
 		prevAttempted = len(missing)
@@ -2994,6 +3182,7 @@ func runRecv(args []string) {
 		}
 	}()
 
+	retiredSenders := map[string]bool{} // sender peer ids we switched away from (only the loop below touches it)
 	go func() {
 		for {
 			var msg sigMsg
@@ -3026,7 +3215,15 @@ func runRecv(args []string) {
 			case "joined":
 				roomFullTries = 0 // we are in; later reconnects are real news again
 			case "offer":
+				// A sender we already moved away from: its late offer (an ICE
+				// restart queued while the line was down) must not pull us
+				// back - that tore down the connections to the sender that
+				// had just rejoined, and the transfer never resumed.
+				if retiredSenders[msg.From] {
+					continue
+				}
 				if prev, _ := remotePeerID.Load().(string); prev != "" && msg.From != "" && prev != msg.From {
+					retiredSenders[prev] = true
 					// A different sender took over the room (web page ->
 					// CLI). Its offers are for brand-new connections: drop
 					// the old ones. The partial file and bitmap stay; the
@@ -3085,6 +3282,9 @@ func runRecv(args []string) {
 				rid, _ := remotePeerID.Load().(string)
 				_ = ws.write(sigMsg{Type: "answer", To: rid, SDP: &ans, PcIdx: ptr(idx)})
 			case "ice":
+				if retiredSenders[msg.From] {
+					continue
+				}
 				pcsMu.Lock()
 				pc := pcs[idx]
 				pcsMu.Unlock()

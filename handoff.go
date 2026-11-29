@@ -90,8 +90,11 @@ func handoffToNewReceiver(h handoff, ws *safeWS, pcs []*webrtc.PeerConnection) {
 // brand-new sender: the receiver's page drops its dead connections, keeps
 // what it has, and its bitmap makes us resume where it stopped - the same
 // path as taking a send over from a web page.
-func rejoinAsNewSender(room string, key []byte, chunk int64, ws *safeWS, pcs []*webrtc.PeerConnection) {
-	fmt.Fprintf(os.Stderr, "\n[stall] the connection did not come back - reconnecting from scratch (the transfer resumes where it stopped)\n")
+func rejoinAsNewSender(room string, key []byte, chunk int64, ws *safeWS, pcs []*webrtc.PeerConnection, why string) {
+	if why == "" {
+		why = "the connection did not come back - reconnecting from scratch (the transfer resumes where it stopped)"
+	}
+	fmt.Fprintf(os.Stderr, "\n[stall] %s\n", why)
 	env := append(os.Environ(), handoffEnv+"="+strings.Join(
 		[]string{room, b64URL.EncodeToString(key), "", "rejoin:" + strconv.FormatInt(chunk, 10)}, "\n"))
 	_ = ws.write(sigMsg{Type: "leave"}) // frees our slot at once (no reconnect grace)
